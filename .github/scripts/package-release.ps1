@@ -51,7 +51,6 @@ $Contents = @(
     'vcruntime140.dll'
     'vcruntime140_1.dll'
     'msvcp140.dll'
-    'DirectML.dll'
     'libvmaf.dll'
     'libvship.dll'
     'fmetrics.dll'

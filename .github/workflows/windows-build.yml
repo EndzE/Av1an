@@ -82,11 +82,11 @@ jobs:
           "FMETRICS_LIB_DIR=$env:GITHUB_WORKSPACE\target\release" >> "$env:GITHUB_ENV"
 
       - name: Condor build
-        run: cargo build --release --bin av1an
+        run: cargo build --release --no-default-features --bin av1an
 
       - name: Generate configuration schema
         shell: pwsh
-        run: cargo run --release --bin generate-schema > california-condor/configuration.schema.json
+        run: cargo run --release --no-default-features --bin generate-schema > california-condor/configuration.schema.json
 
       # The assets are a directory: the VMAF models and the MinGW runtime must
       # sit beside the executable or they are not found.

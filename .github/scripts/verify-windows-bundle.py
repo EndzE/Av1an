@@ -12,7 +12,7 @@ import zipfile
 
 REQUIRED = (
     "av1an.exe", "ffms2.dll", "libvmaf.dll", "libvship.dll", "fmetrics.dll",
-    "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "DirectML.dll",
+    "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
     "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll",
     "model/vmaf_v0.6.1.json", "model/transnetv2.onnx",
 )
