@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::utils::cancellation::Cancellation;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossbeam_channel::Receiver;
 use tracing::debug;
 
@@ -19,7 +19,7 @@ use super::{
     error::ParallelEncoderError,
     lifecycle::{Stop, retain_error},
     progress::{AttemptProgress, Progress, drain_finished_results, relay_progress},
-    task::{ParallelEncoderResult, ResultStream, Task},
+    task::{ParallelEncoderResult, PublishedResult, ResultStream, Task},
 };
 use crate::{
     core::{
@@ -51,8 +51,7 @@ pub(super) fn spawn_filter(
                 .and_then(|cells| cells.get(&task.original_index))
                 .cloned()
                 .unwrap_or_else(|| Arc::new(Mutex::new(None)));
-            let mut stage =
-                FfmpegFilter::spawn_cancel(frames_rx, window, graph, failure, cancellation)?;
+            let mut stage = FfmpegFilter::spawn(frames_rx, window, graph, failure, cancellation)?;
             Ok((stage.take_receiver()?, Some(stage)))
         },
         None => Ok((frames_rx, None)),
@@ -64,6 +63,7 @@ pub(super) struct SceneOutcome {
     pub(super) temp_output: std::path::PathBuf,
     pub(super) bytes: u64,
     pub(super) usable: bool,
+    pub(super) identity: serde_json::Value,
 }
 
 /// Renames a usable encode to its final path, or discards it and flags the
@@ -74,22 +74,34 @@ pub(super) fn finalize_scene(
     output: &std::path::Path,
     progress: &mut AttemptProgress<'_>,
     encoder_errored: &AtomicBool,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     if outcome.usable {
         #[cfg(all(test, target_os = "linux"))]
         super::tests::shutdown::internal_integration::fault("size", progress.scene())?;
         super::artifact::protect_existing(output)?;
-        fs::rename(outcome.temp_output, output)?;
+        let mut identity = outcome.identity;
+        identity["path"] = serde_json::to_value(
+            crate::models::sequence::provenance::artifact_destination(output)?,
+        )?;
+        crate::core::output::persist_output(
+            tempfile::TempPath::try_from_path(outcome.temp_output)?,
+            output,
+            false,
+        )
+        .map_err(|error| error.error)
+        .with_context(|| format!("Publishing encoded artifact {}", output.display()))?;
         #[cfg(all(test, target_os = "linux"))]
         super::tests::artifact_validation::resume_policy::internal_integration::after_rename(
             output,
         );
+        super::artifact::ensure_unchanged(output, &identity)?;
         progress.commit(outcome.bytes);
+        Ok(identity)
     } else {
         let _ = fs::remove_file(&outcome.temp_output);
         encoder_errored.store(true, Ordering::Relaxed);
+        Ok(serde_json::Value::Null)
     }
-    Ok(())
 }
 
 /// The consumer owns filter cleanup and joins the progress relay even when
@@ -133,7 +145,7 @@ pub(super) fn consume_frames(
             let result = task
                 .encoder
                 // encode_attempts retains the exclusive TempDir through this call.
-                .encode_owned_with_stream_cancel(frames, temp, tx, clip_info, cancellation)
+                .encode_owned_with_stream(frames, temp, tx, clip_info, cancellation)
                 .or_else(|error| {
                     if error.is::<crate::utils::cancellation::Cancelled>() {
                         Err(error)
@@ -211,6 +223,7 @@ pub(super) struct EncodedAttempt<'a> {
     pub(super) path: std::path::PathBuf,
     pub(super) result: EncoderResult,
     pub(super) bytes: u64,
+    pub(super) identity: serde_json::Value,
     pub(super) progress: AttemptProgress<'a>,
 }
 
@@ -256,7 +269,9 @@ pub(super) fn encode_attempts<'a>(
         let directory = tempfile::Builder::new()
             .prefix(".av1an-attempt-")
             .tempdir_in(task.output.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
-        let path = directory.path().join(format!("scene.{}", task.encoder.output_extension()));
+        let path = directory
+            .path()
+            .join(format!("scene.{}", task.encoder.base().output_extension()));
         let attempt_progress = AttemptProgress::new(
             progress,
             task.original_index,
@@ -265,22 +280,31 @@ pub(super) fn encode_attempts<'a>(
         );
         let encoded = encode(&path, &attempt_progress).and_then(|result| {
             stop.cancellation.check_forced()?;
-            let bytes = super::artifact::validate(
-                &path,
-                task.frame_indices.len(),
-                options.validate_frame_count,
-                &stop.cancellation,
-            )
-            .map_err(|error| error.context(RetryableAttempt))?;
-            Ok((result, bytes))
+            let checked = || {
+                let identity = super::artifact::identity(&path)?;
+                let bytes = super::artifact::validate(
+                    &path,
+                    task.frame_indices.len(),
+                    options.validate_frame_count,
+                    &stop.cancellation,
+                )?;
+                super::artifact::ensure_unchanged(&path, &identity)?;
+                Ok::<_, anyhow::Error>((result, bytes, identity))
+            };
+            checked().map_err(|error| {
+                error
+                    .context(format!("Validating encoded artifact {}", path.display()))
+                    .context(RetryableAttempt)
+            })
         });
         match encoded {
-            Ok((result, bytes)) => {
+            Ok((result, bytes, identity)) => {
                 return Ok(EncodedAttempt {
                     _directory: directory,
                     path,
                     result,
                     bytes,
+                    identity,
                     progress: attempt_progress,
                 });
             },
@@ -316,71 +340,27 @@ pub(super) fn encode_attempts<'a>(
 }
 
 /// Sends a scene's result to the persistence channel and returns it.
-fn report_result(
-    results_tx: &crossbeam_channel::Sender<ParallelEncoderResult>,
+pub(super) fn report_result(
+    results_tx: &crossbeam_channel::Sender<PublishedResult>,
     finished_scenes: &Semaphore,
     result: ParallelEncoderResult,
+    identity: serde_json::Value,
 ) -> Result<ParallelEncoderResult> {
-    results_tx.send(result.clone())?;
+    results_tx.send(PublishedResult {
+        result: result.clone(),
+        identity,
+    })?;
     finished_scenes.release();
     Ok(result)
 }
 
 impl ParallelEncoder {
-    #[inline]
-    pub fn encode_tasks(
-        input: &mut Input,
-        workers: u8,
-        tasks: VecDeque<Task>,
-        progress_tx: std::sync::mpsc::Sender<SequenceStatus>,
-        cancelled: Arc<AtomicBool>,
-    ) -> Result<Vec<Option<ParallelEncoderResult>>> {
-        Self::encode_tasks_cancel(input, workers, tasks, progress_tx, cancelled.into())
-    }
-
-    /// Force-capable dispatcher, defaulting to three total attempts per scene.
-    /// All active worker owners join before return.
-    #[inline]
-    pub fn encode_tasks_cancel(
-        input: &mut Input,
-        workers: u8,
-        tasks: VecDeque<Task>,
-        progress_tx: std::sync::mpsc::Sender<SequenceStatus>,
-        cancelled: Cancellation,
-    ) -> Result<Vec<Option<ParallelEncoderResult>>> {
-        Self::encode_tasks_with_validation(input, workers, tasks, progress_tx, cancelled, true)
-    }
-
-    /// Explicit count-only policy for intentional frame-changing filters.
-    /// Successful encoder status and nonempty regular output remain mandatory.
-    /// Retains the default of three total attempts per scene.
-    #[inline]
-    pub fn encode_tasks_with_validation(
-        input: &mut Input,
-        workers: u8,
-        tasks: VecDeque<Task>,
-        progress_tx: std::sync::mpsc::Sender<SequenceStatus>,
-        cancelled: Cancellation,
-        validate_frame_count: bool,
-    ) -> Result<Vec<Option<ParallelEncoderResult>>> {
-        Self::encode_tasks_with_options(
-            input,
-            workers,
-            tasks,
-            progress_tx,
-            cancelled,
-            ParallelEncoderOptions {
-                validate_frame_count,
-                ..Default::default()
-            },
-        )
-    }
-
-    /// Explicit attempt/count policy. Non-replayable scenes with more than one
+    /// Encodes scenes with the given attempt and validation policy, joining
+    /// all workers before returning. Non-replayable scenes with more than one
     /// attempt capture one anonymous Y4M disk spool before the first encode.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub fn encode_tasks_with_options(
+    pub fn encode_tasks(
         input: &mut Input,
         workers: u8,
         tasks: VecDeque<Task>,
@@ -392,7 +372,7 @@ impl ParallelEncoder {
             anyhow::bail!(ParallelEncoderError::NoWorkers);
         }
         let (results_tx, results_rx) = crossbeam_channel::unbounded();
-        let mut on_results = |_results: Vec<ParallelEncoderResult>| -> Result<()> { Ok(()) };
+        let mut on_results = |_results: Vec<PublishedResult>| -> Result<()> { Ok(()) };
         let mut stream = ResultStream {
             results_tx,
             results_rx: &results_rx,
@@ -423,7 +403,7 @@ impl ParallelEncoder {
         tasks: VecDeque<Task>,
         progress_tx: std::sync::mpsc::Sender<SequenceStatus>,
         cancelled: Cancellation,
-        stream: &mut ResultStream<'_, impl FnMut(Vec<ParallelEncoderResult>) -> Result<()>>,
+        stream: &mut ResultStream<'_, impl FnMut(Vec<PublishedResult>) -> Result<()>>,
         options: ParallelEncoderOptions,
     ) -> Result<Vec<Option<ParallelEncoderResult>>> {
         Self::encode_tasks_with_baseline(
@@ -449,7 +429,7 @@ impl ParallelEncoder {
         tasks: VecDeque<Task>,
         progress_tx: std::sync::mpsc::Sender<SequenceStatus>,
         cancelled: Cancellation,
-        stream: &mut ResultStream<'_, impl FnMut(Vec<ParallelEncoderResult>) -> Result<()>>,
+        stream: &mut ResultStream<'_, impl FnMut(Vec<PublishedResult>) -> Result<()>>,
         options: ParallelEncoderOptions,
         initial_frames: usize,
     ) -> Result<Vec<Option<ParallelEncoderResult>>> {
@@ -576,7 +556,7 @@ impl ParallelEncoder {
                                       stop, STREAM_WINDOW);
                                  spool.as_mut().map_or_else(
                                      || consume(direct.take().expect("one direct attempt")),
-                                     |file| crate::core::encoder::spool::replay_cancel(file, &task.output, cancelled, consume),
+                                     |file| crate::core::encoder::spool::replay(file, &task.output, cancelled, consume),
                                  )
                              })?;
                             // EOF alone is not success: a failed producer can leave
@@ -592,11 +572,11 @@ impl ParallelEncoder {
                              let bitrate = super::checked_bitrate(bytes, task.frame_indices.len(), framerate)
                                  .map_err(|error| error.context(format!("Scene {} bitrate", task.original_index)))?;
                              let result = cancelled.publish(|| {
-                              finalize_scene(SceneOutcome { temp_output: attempt.path.clone(), bytes, usable: true },
-                                  &task.output, &mut attempt.progress, &stop.stopped)?;
+                               let identity = finalize_scene(SceneOutcome { temp_output: attempt.path.clone(), bytes, usable: true, identity: attempt.identity },
+                                   &task.output, &mut attempt.progress, &stop.stopped)?;
                              let result = report_result(&results_tx, &finished, ParallelEncoderResult {
                                   scene: task.original_index, started, ended, bytes, bitrate, result: attempt.result.clone(),
-                             })?;
+                              }, identity)?;
                              Ok(result)
                              })?;
                             guard.success();
@@ -631,7 +611,7 @@ impl ParallelEncoder {
                     super::tests::dispatch::internal_integration::before_admission(&stop, task);
                     // Reserve a real worker before creating/decoding its input.
                     // The worker owns this permit through completion, never reacquires it.
-                    let Some(permit) = stop.workers.acquire_owned_cancel(&cancelled) else {
+                    let Some(permit) = stop.workers.acquire_owned(&cancelled) else {
                         break;
                     };
                     if stop.stopped(&cancelled) {
@@ -651,6 +631,7 @@ impl ParallelEncoder {
                         },
                     }
                     #[cfg(all(test, target_os = "linux"))]
+                    #[expect(deprecated, reason = "the existing test hook uses an AtomicBool")]
                     super::tests::dispatch::internal_integration::after_handoff(&cancelled.legacy_flag());
                     // The worker owns the stop check after handoff. If it has
                     // started, graceful cancellation must still feed its input.
@@ -672,7 +653,7 @@ impl ParallelEncoder {
                     super::tests::shutdown::internal_integration::fault("decode", task.original_index)?;
                     #[cfg(all(test, target_os = "linux"))]
                     super::tests::dispatch::internal_integration::before_frames(&stop);
-                    let produced = input.y4m_frames_cancel(frames_tx.clone(), &task.frame_indices, &cancelled);
+                    let produced = input.y4m_frames(frames_tx.clone(), &task.frame_indices, &cancelled);
                     #[cfg(all(test, target_os = "linux"))]
                     super::tests::dispatch::internal_integration::producer_returned(&produced);
                     if let Err(err) = produced {
@@ -804,6 +785,10 @@ mod tests {
                     temp_output: temp_output.clone(),
                     bytes: 42,
                     usable: true,
+                    identity: crate::core::sequence::parallel_encoder::artifact::identity(
+                        &temp_output,
+                    )
+                    .expect("identity of test chunk"),
                 },
                 &output,
                 &mut attempt,
@@ -858,6 +843,7 @@ mod tests {
                     temp_output: temp_output.clone(),
                     bytes: 42,
                     usable: false,
+                    identity: serde_json::Value::Null,
                 },
                 &output,
                 &mut attempt,
