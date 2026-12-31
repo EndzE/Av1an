@@ -1,0 +1,165 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 142d135a..2f4bc514 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -10,7 +10,7 @@ resolver = "3"
+ 
+ [workspace.dependencies]
+ anyhow = "1.0.99"
+-andean-condor = { path = "./andean-condor" }
++andean-condor = { path = "./andean-condor", default-features = false }
+ num-traits = "0.2.19"
+ once_cell = "1.8.0"
+ path_abs = "0.5.1"
+diff --git a/andean-condor/Cargo.toml b/andean-condor/Cargo.toml
+index f4f04e46..da8d8d9f 100644
+--- a/andean-condor/Cargo.toml
++++ b/andean-condor/Cargo.toml
+@@ -39,7 +39,7 @@ nom = "8.0.0"
+ once_cell = { workspace = true }
+ # Pinned: later rcs drop the x86_64-apple-darwin prebuilt and enforce strict
+ # execution-provider dist matching.
+-ort = "=2.0.0-rc.12"
++ort = { version = "=2.0.0-rc.12", optional = true }
+ pastey = "0.2.0"
+ path_abs = { workspace = true }
+ schemars = "1.2.2"
+@@ -61,24 +61,28 @@ which = "8.0.0"
+ # ships (DirectML on Windows, CoreML on macOS); the rest are opt-in because
+ # they select a much larger prebuilt runtime at build time.
+ [target.'cfg(windows)'.dependencies]
+-ort = { version = "=2.0.0-rc.12", features = ["directml"] }
++ort = { version = "=2.0.0-rc.12", features = ["directml"], optional = true }
+ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
+ 
+ [target.'cfg(unix)'.dependencies]
+ libc = "0.2.191"
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+-ort = { version = "=2.0.0-rc.12", features = ["coreml"] }
++ort = { version = "=2.0.0-rc.12", features = ["coreml"], optional = true }
+ 
+ [features]
+-default = []
++default = ["transnetv2"]
++# The TransNetV2 scene detector, which needs ONNX Runtime. ort only has
++# prebuilt runtimes for some targets (none for x86_64-pc-windows-gnu), so
++# builds for other targets can leave this out.
++transnetv2 = ["dep:ort"]
+ # Hardware acceleration for the TransNetV2 scene detector. Providers register
+ # fail-silently, so any provider the installed ONNX Runtime lacks falls back
+ # to CPU.
+-cuda = ["ort/cuda"]
+-webgpu = ["ort/webgpu"]
+-rocm = ["ort/rocm"]
+-openvino = ["ort/openvino"]
++cuda = ["transnetv2", "ort/cuda"]
++webgpu = ["transnetv2", "ort/webgpu"]
++rocm = ["transnetv2", "ort/rocm"]
++openvino = ["transnetv2", "ort/openvino"]
+ 
+ [lints.clippy]
+ # Performance
+diff --git a/andean-condor/src/core/sequence/scene_detector.rs b/andean-condor/src/core/sequence/scene_detector.rs
+index ebe95511..4f8b3674 100644
+--- a/andean-condor/src/core/sequence/scene_detector.rs
++++ b/andean-condor/src/core/sequence/scene_detector.rs
+@@ -36,6 +36,7 @@ pub static DETAILS: SequenceDetails = SequenceDetails {
+     version: "0.0.1-A",
+ };
+ 
++#[cfg(feature = "transnetv2")]
+ mod transnetv2;
+ 
+ pub struct SceneDetector {
+@@ -62,6 +63,10 @@ where
+             Input::validate(&input.as_data())?;
+         }
+         self.method.validate_lengths()?;
++        #[cfg(not(feature = "transnetv2"))]
++        if matches!(self.method, SceneDetectionMethod::TransNetV2 { .. }) {
++            bail!(SceneDetectorError::TransNetV2Unavailable);
++        }
+ 
+         Ok(((), vec![]))
+     }
+@@ -266,6 +271,7 @@ where
+                         return Ok(((), warnings));
+                     }
+                 },
++                #[cfg(feature = "transnetv2")]
+                 SceneDetectionMethod::TransNetV2 {
+                     minimum_length,
+                     maximum_length,
+@@ -309,6 +315,10 @@ where
+                         return Ok(((), warnings));
+                     }
+                 },
++                #[cfg(not(feature = "transnetv2"))]
++                SceneDetectionMethod::TransNetV2 { .. } => {
++                    bail!(SceneDetectorError::TransNetV2Unavailable);
++                },
+                 SceneDetectionMethod::None { maximum_length, .. } => {
+                     debug!(
+                         "Scene Detection Disabled. Splitting into {} frame chunks",
+@@ -407,6 +417,9 @@ pub enum SceneDetectorError {
+     InputFrameMismatch(usize, usize),
+     #[error("Scene detection failed: {0}")]
+     SceneDetectionFailed(String),
++    #[cfg(not(feature = "transnetv2"))]
++    #[error("TransNetV2 is not available: Av1an was built without the `transnetv2` feature")]
++    TransNetV2Unavailable,
+ }
+ 
+ /// Per-frame scenecut scores for the absolute frame range `[start, end)`.
+@@ -430,6 +443,7 @@ fn scenecut_scores(
+ 
+ /// Per-frame TransNetV2 probabilities for the absolute frame range
+ /// `[start, end)`. `predictions` is indexed relative to `last_frame`.
++#[cfg(feature = "transnetv2")]
+ fn transnetv2_scores(
+     predictions: &[f32],
+     last_frame: usize,
+@@ -648,6 +662,7 @@ mod tests {
+                     method: ScenecutMethod::Standard,
+                     save_scores: false,
+                 },
++                #[cfg(feature = "transnetv2")]
+                 SceneDetectionMethod::TransNetV2 {
+                     minimum_length,
+                     maximum_length,
+@@ -802,6 +817,7 @@ mod tests {
+ 
+     /// Regression: TransNetV2 predictions are indexed from the resumed frame,
+     /// so stored keys must be offset by `last_frame`.
++    #[cfg(feature = "transnetv2")]
+     #[test]
+     fn resumed_run_keys_transnetv2_scores_by_absolute_frame() {
+         let predictions = vec![0.1f32, 0.2, 0.3, 0.4];
+diff --git a/california-condor/Cargo.toml b/california-condor/Cargo.toml
+index 7d29dfc8..c9ca34b2 100644
+--- a/california-condor/Cargo.toml
++++ b/california-condor/Cargo.toml
+@@ -68,7 +68,9 @@ vergen-git2 = { version = "9.1.0", features = ["build", "rustc", "cargo"] }
+ embed-resource = "3.0.12"
+ 
+ [features]
+-default = []
++default = ["transnetv2"]
++# The TransNetV2 scene detector (ONNX Runtime); see andean-condor.
++transnetv2 = ["andean-condor/transnetv2"]
+ # Hardware acceleration for the TransNetV2 scene detector; see andean-condor.
+ cuda = ["andean-condor/cuda"]
+ webgpu = ["andean-condor/webgpu"]
+diff --git a/california-condor/tests/commands/handlers/detect_scenes.rs b/california-condor/tests/commands/handlers/detect_scenes.rs
+index abccc8df..9e734acf 100644
+--- a/california-condor/tests/commands/handlers/detect_scenes.rs
++++ b/california-condor/tests/commands/handlers/detect_scenes.rs
+@@ -568,6 +568,7 @@ mod tests {
+ 
+     /// Runs the full CLI path through TransNetV2. Ignored by default because
+     /// it needs the ~31 MB model resolved from one of the search locations.
++    #[cfg(feature = "transnetv2")]
+     #[serial]
+     #[test]
+     #[ignore = "requires the TransNetV2 model (~31 MB) to be present"]

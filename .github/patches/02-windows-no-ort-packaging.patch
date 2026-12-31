@@ -1,0 +1,28 @@
+diff --git a/.github/scripts/package-release.ps1 b/.github/scripts/package-release.ps1
+index 7f6c4cd8..55056a0f 100644
+--- a/.github/scripts/package-release.ps1
++++ b/.github/scripts/package-release.ps1
+@@ -51,7 +51,6 @@ $Contents = @(
+     'vcruntime140.dll'
+     'vcruntime140_1.dll'
+     'msvcp140.dll'
+-    'DirectML.dll'
+     'libvmaf.dll'
+     'libvship.dll'
+     'fmetrics.dll'
+diff --git a/.github/scripts/verify-windows-bundle.py b/.github/scripts/verify-windows-bundle.py
+index b4c8856d..64812f15 100644
+--- a/.github/scripts/verify-windows-bundle.py
++++ b/.github/scripts/verify-windows-bundle.py
+@@ -12,9 +12,9 @@ import zipfile
+ 
+ REQUIRED = (
+     "av1an.exe", "ffms2.dll", "libvmaf.dll", "libvship.dll", "fmetrics.dll",
+-    "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "DirectML.dll",
++    "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
+     "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll",
+-    "model/vmaf_v0.6.1.json", "model/transnetv2.onnx",
++    "model/vmaf_v0.6.1.json",
+ )
+ # Windows inbox DLLs only: VC redistributables, ORT and DirectML must be bundled.
+ SYSTEM_DLLS = set("""

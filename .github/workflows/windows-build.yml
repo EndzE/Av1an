@@ -71,7 +71,7 @@ jobs:
       # Stages FFMS2, libvmaf and its MinGW runtime, libvship and fmetrics.
       - name: Stage native libraries
         shell: pwsh
-        run: ./.github/scripts/stage-native-libs.ps1 -StageDir target/release
+        run: ./.github/scripts/stage-native-libs.ps1 -StageDir target/release -SkipTransNetV2
 
       # The crates find their libraries relative to the staged copies.
       - name: Record the native library search paths

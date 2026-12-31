@@ -1,0 +1,327 @@
+# Automated upstream sync and rolling Windows x64 (no-ort) release workflow.
+#
+# - Runs daily at 06:00 UTC (plus on patch/workflow edits and manual dispatch).
+# - Skips building completely when rust-av/Av1an:main and local patches are unchanged.
+# - Checks out upstream directly and applies .github/patches/*.patch (no PAT needed).
+# - Updates a single rolling `latest` pre-release in-place (no release spam).
+# - Opens (or updates) one deduplicated `manual-patch-needed` issue on patch/build
+#   failure, and auto-closes it once a subsequent build succeeds.
+name: Sync & Release No-ORT (Windows x64)
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  push:
+    branches: [build-no-ort]
+    paths:
+      - '.github/patches/**'
+      - '.github/scripts/no-ort-helper.py'
+      - '.github/workflows/sync-release-no-ort.yml'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Build and republish even if upstream SHA and patches are unchanged'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-release-no-ort
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: rust-av/Av1an
+  UPSTREAM_BRANCH: main
+  RELEASE_TAG: latest
+
+jobs:
+  check:
+    name: Check upstream & validate patches
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      reason: ${{ steps.check.outputs.reason }}
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+      upstream_short: ${{ steps.check.outputs.upstream_short }}
+      last_upstream_sha: ${{ steps.check.outputs.last_upstream_sha }}
+      patches_sha: ${{ steps.check.outputs.patches_sha }}
+      transnetv2_upstream: ${{ steps.patch_check.outputs.transnetv2_upstream }}
+      zig_version: ${{ steps.patch_check.outputs.zig_version }}
+      patch_failed: ${{ steps.patch_check.outcome == 'failure' && 'true' || 'false' }}
+    steps:
+      - name: Checkout fork config
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: fork
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check upstream commit vs latest release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B fork/.github/scripts/no-ort-helper.py check \
+            --upstream-repo "$UPSTREAM_REPO" \
+            --upstream-branch "$UPSTREAM_BRANCH" \
+            --patches-dir fork/.github/patches \
+            --tag "$RELEASE_TAG" \
+            --force "${{ github.event_name == 'workflow_dispatch' && inputs.force_build || false }}" \
+            --output-file "$GITHUB_OUTPUT"
+
+      - name: Checkout upstream source for patch verification
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: rust-av/Av1an
+          ref: ${{ steps.check.outputs.upstream_sha }}
+          path: upstream
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify no-ort patches apply cleanly
+        id: patch_check
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          python3 -B fork/.github/scripts/no-ort-helper.py apply-patches \
+            --repo-dir upstream \
+            --patches-dir fork/.github/patches \
+            --output-file "$GITHUB_OUTPUT" \
+            --error-file "$RUNNER_TEMP/patch-error.md"
+
+      - name: Upload patch failure report
+        if: failure() && steps.patch_check.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: patch-error-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/patch-error.md
+          retention-days: 1
+          if-no-files-found: ignore
+
+  build:
+    name: Build Windows x64 (No ORT)
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      FFMS_LIB_DIR: C:\ffms2\x64
+      FFMS_INCLUDE_DIR: C:\ffms2\include
+    steps:
+      - name: Checkout fork patches and helper
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Stage fork tools outside workspace
+        shell: pwsh
+        run: |
+          $toolsDir = Join-Path $env:RUNNER_TEMP 'no-ort-tools'
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+          Copy-Item -Recurse -Force .github/patches (Join-Path $toolsDir 'patches')
+          Copy-Item -Force .github/scripts/no-ort-helper.py (Join-Path $toolsDir 'no-ort-helper.py')
+
+      - name: Checkout upstream Av1an
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: rust-av/Av1an
+          ref: ${{ needs.check.outputs.upstream_sha }}
+          fetch-depth: 0
+          clean: true
+          persist-credentials: false
+
+      - name: Apply no-ort patches
+        shell: pwsh
+        run: |
+          $toolsDir = Join-Path $env:RUNNER_TEMP 'no-ort-tools'
+          python -B (Join-Path $toolsDir 'no-ort-helper.py') apply-patches `
+            --repo-dir . `
+            --patches-dir (Join-Path $toolsDir 'patches')
+          if ($LASTEXITCODE -ne 0) { throw 'Patch application failed.' }
+
+      - name: NASM setup
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
+        with:
+          from-source: false
+
+      - name: Zig setup
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ needs.check.outputs.zig_version }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          python-version: 3.14
+          activate-environment: true
+
+      - name: VapourSynth Python package installation
+        run: |
+          uv pip install vapoursynth==79
+          vapoursynth config
+          "VSSCRIPT_PATH=$(vapoursynth get-vsscript)" >> "$env:GITHUB_ENV"
+
+      - name: FFMS2 installation
+        run: |
+          curl.exe -fL -o ffms2.7z "https://github.com/FFMS/ffms2/releases/download/5.0/ffms2-5.0-msvc.7z"
+          if ($LASTEXITCODE -ne 0) { throw 'FFMS2 download failed.' }
+          $pin = (Get-Content .github/.env | Where-Object { $_ -match '^FFMS2_SHA256=' }) -replace '^FFMS2_SHA256=', ''
+          if ($pin -notmatch '^[0-9a-f]{64}$' -or (Get-FileHash -Algorithm SHA256 ffms2.7z).Hash -ne $pin) {
+            throw 'FFMS2 SHA-256 mismatch or missing pin; refusing extraction.'
+          }
+          7z x ffms2.7z
+          if ($LASTEXITCODE -ne 0) { throw 'FFMS2 extraction failed.' }
+          Move-Item -Path "ffms2-5.0-msvc" -Destination "C:\ffms2"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Stage native libraries (without TransNetV2 model)
+        shell: pwsh
+        run: ./.github/scripts/stage-native-libs.ps1 -StageDir target/release -SkipTransNetV2
+
+      - name: Record native library search paths
+        shell: pwsh
+        run: |
+          "VSHIP_PLUGIN_PATH=$env:GITHUB_WORKSPACE\target\release" >> "$env:GITHUB_ENV"
+          "VMAF_MODEL_PATH=$env:GITHUB_WORKSPACE\target\release\model" >> "$env:GITHUB_ENV"
+          "FMETRICS_LIB_DIR=$env:GITHUB_WORKSPACE\target\release" >> "$env:GITHUB_ENV"
+
+      - name: Build Av1an (no default features / no ORT)
+        run: cargo build --release --no-default-features --bin av1an
+
+      - name: Generate configuration schema
+        shell: pwsh
+        run: cargo run --release --no-default-features --bin generate-schema > california-condor/configuration.schema.json
+
+      - name: Package Windows release archive
+        shell: pwsh
+        run: ./.github/scripts/package-release.ps1
+
+      - name: Verify clean-extracted Windows bundle (native + no ORT)
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $readobj = Join-Path $env:ProgramFiles 'LLVM/bin/llvm-readobj.exe'
+          if (-not (Test-Path $readobj -PathType Leaf)) { throw 'Runner prerequisite llvm-readobj is missing.' }
+          python -B ./.github/scripts/verify-windows-bundle.py target/av1an-windows-x64.zip --native --readobj $readobj
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows archive smoke failed.' }
+          $toolsDir = Join-Path $env:RUNNER_TEMP 'no-ort-tools'
+          python -B (Join-Path $toolsDir 'no-ort-helper.py') verify-no-ort-zip --zip-path target/av1an-windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Archive unexpectedly contained ORT/TransNetV2 files.' }
+
+      - name: Stage release assets and changelog
+        shell: pwsh
+        run: |
+          $toolsDir = Join-Path $env:RUNNER_TEMP 'no-ort-tools'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Force target/av1an-windows-x64.zip dist/av1an-windows-x64.zip
+          Copy-Item -Force california-condor/configuration.schema.json dist/configuration.schema.json
+          python -B (Join-Path $toolsDir 'no-ort-helper.py') release-notes `
+            --repo-dir . `
+            --upstream-repo "$env:UPSTREAM_REPO" `
+            --upstream-sha "${{ needs.check.outputs.upstream_sha }}" `
+            --last-upstream-sha "${{ needs.check.outputs.last_upstream_sha }}" `
+            --patches-sha "${{ needs.check.outputs.patches_sha }}" `
+            --transnetv2-upstream "${{ needs.check.outputs.transnetv2_upstream }}" `
+            --zip-path dist/av1an-windows-x64.zip `
+            --output dist/release-notes.md
+          if ($LASTEXITCODE -ne 0) { throw 'Release notes generation failed.' }
+
+      - name: Upload release handoff
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: no-ort-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Update rolling latest release
+    needs: [check, build]
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - name: Checkout fork helper
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download release handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: no-ort-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist
+
+      - name: Publish rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B .github/scripts/no-ort-helper.py publish \
+            --tag "$RELEASE_TAG" \
+            --target-sha "$GITHUB_SHA" \
+            --notes-file dist/release-notes.md \
+            --upstream-repo "$UPSTREAM_REPO" \
+            --upstream-sha "${{ needs.check.outputs.upstream_sha }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --assets \
+              dist/av1an-windows-x64.zip \
+              dist/av1an-windows-x64.zip.sha256 \
+              dist/configuration.schema.json
+
+  report-failure:
+    name: Report manual patch / build failure
+    needs: [check, build, publish]
+    if: >-
+      always() &&
+      (needs.check.result == 'failure' || needs.build.result == 'failure' || needs.publish.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout fork helper
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download patch failure report (if any)
+        if: needs.check.outputs.patch_failed == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: patch-error-${{ github.run_id }}-${{ github.run_attempt }}
+          path: failure-details
+
+      - name: Open or update deduplicated GitHub issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ needs.check.outputs.patch_failed }}" = "true" ]; then
+            STAGE="patch"
+          elif [ "${{ needs.check.result }}" = "failure" ]; then
+            STAGE="check"
+          elif [ "${{ needs.build.result }}" = "failure" ]; then
+            STAGE="build"
+          else
+            STAGE="publish"
+          fi
+          python3 -B .github/scripts/no-ort-helper.py report-failure \
+            --stage "$STAGE" \
+            --upstream-repo "$UPSTREAM_REPO" \
+            --upstream-sha "${{ needs.check.outputs.upstream_sha }}" \
+            --last-upstream-sha "${{ needs.check.outputs.last_upstream_sha }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --details-file failure-details/patch-error.md
